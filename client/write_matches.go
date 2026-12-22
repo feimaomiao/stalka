@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"time"
 
 	"github.com/feimaomiao/stalka/dbtypes"
 	"github.com/feimaomiao/stalka/pandatypes"
@@ -36,9 +35,12 @@ type WriteResult struct {
 	// changed counts the rows a batch inserted or updated. Rows that already
 	// matched don't count.
 	changed int64
-	// missed holds the modified_at of every match that wasn't written, so the
-	// change poll knows how far back to ask again.
-	missed []time.Time
+	// missed holds the matches that weren't written, for the change poll to try
+	// again.
+	missed pandatypes.MatchLikes
+	// err is set if the database couldn't be read, in which case no match was
+	// tried.
+	err error
 }
 
 // WriteMatches writes the matches to the database, along with any tournament,
@@ -50,18 +52,13 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) WriteResu
 	if len(matches) == 0 {
 		return result
 	}
-	missAll := func() WriteResult {
-		for _, match := range matches {
-			result.missed = append(result.missed, match.ModifiedAt)
-		}
-		return result
-	}
 	// Tournaments go first: fetching a missing one also stores its series.
 	tournaments, err := client.ensureStored(FlagTournament, client.DBConnector.ExistingTournamentIDs,
 		matchIDs(matches, func(m pandatypes.MatchLike) int { return m.Tournament.ID }))
 	if err != nil {
 		client.Logger.Errorf("Error checking tournaments: %v", err)
-		return missAll()
+		result.err = err
+		return result
 	}
 	// A match can move to a series its stored tournament doesn't point at yet, so
 	// having the tournament doesn't mean the series is there.
@@ -69,7 +66,8 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) WriteResu
 		matchIDs(matches, func(m pandatypes.MatchLike) int { return m.Serie.ID }))
 	if err != nil {
 		client.Logger.Errorf("Error checking series: %v", err)
-		return missAll()
+		result.err = err
+		return result
 	}
 
 	writable := make(pandatypes.MatchLikes, 0, len(matches))
@@ -77,13 +75,14 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) WriteResu
 		if !tournaments[match.Tournament.ID] || !series[match.Serie.ID] {
 			client.Logger.Errorf("Skipping match %d: tournament %d or series %d is missing",
 				match.ID, match.Tournament.ID, match.Serie.ID)
-			result.missed = append(result.missed, match.ModifiedAt)
+			result.missed = append(result.missed, match)
 			continue
 		}
 		writable = append(writable, match)
 	}
-	// A batch holds its row locks until it commits. Taking them in one order
-	// keeps the minute poll and the daily run from deadlocking each other.
+	// A batch holds its row locks until it commits. Taking them in one order, as
+	// missingTeams does too, keeps the minute poll and the daily run from
+	// deadlocking each other.
 	slices.SortStableFunc(writable, func(a, b pandatypes.MatchLike) int { return cmp.Compare(a.ID, b.ID) })
 
 	rows := client.missingTeams(writable)
@@ -92,9 +91,15 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) WriteResu
 	}
 	changed, failed := client.writeRows(rows)
 	result.changed = changed
+	failedIDs := make(map[int]bool)
 	for _, row := range failed {
 		if match, ok := row.(pandatypes.MatchRow); ok {
-			result.missed = append(result.missed, match.ModifiedAt)
+			failedIDs[match.ID] = true
+		}
+	}
+	for _, match := range writable {
+		if failedIDs[match.ID] {
+			result.missed = append(result.missed, match)
 		}
 	}
 	return result
@@ -189,6 +194,7 @@ func (client *PandaClient) missingTeams(matches pandatypes.MatchLikes) []pandaty
 		client.Logger.Errorf("Error checking teams: %v", err)
 		return nil
 	}
+	slices.Sort(ids)
 	rows := make([]pandatypes.RowLike, 0)
 	for _, id := range ids {
 		if !stored[id] {

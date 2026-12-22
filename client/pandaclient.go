@@ -53,14 +53,16 @@ type PandaClient struct {
 	// DB is the pool behind DBConnector, for writes that go out as one batch.
 	DB  BatchDB
 	Run atomic.Int64
-	// changedSince is how far GetChangedMatches has read. Only that uses it.
-	changedSince time.Time
-	Ctx          context.Context
+	// changes is where GetChangedMatches reads next, and missed holds the matches
+	// it has to try again, by id. Only the change poll uses them.
+	changes changeCursor
+	missed  map[int]missedMatch
+	Ctx     context.Context
 }
 
 // Startup fills an empty or long outdated database: every page of games,
 // leagues, series, tournaments, teams and matches. At Pandascore's 60 requests a
-// minute that takes a couple of minutes, so check NeedsSetup first.
+// minute that takes a couple of minutes, so check ResumeChanges first.
 // @returns an error if any of the requests fail.
 func (client *PandaClient) Startup() error {
 	steps := []func() error{

@@ -141,7 +141,7 @@ func main() {
 	}
 	// Failures past this point are logged, not fatal: a restart would repeat the
 	// same requests and fix nothing, while the tickers keep data moving.
-	needsSetup := client.NeedsSetup()
+	needsSetup := !client.ResumeChanges()
 	sync := func() {
 		var syncErr error
 		if needsSetup {

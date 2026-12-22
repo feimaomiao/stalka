@@ -268,6 +268,9 @@ func (client *PandaClient) GetMatches(setup bool) error {
 	wg.Wait()
 
 	written := client.WriteMatches(slices.Concat(upcoming.matches, past.matches))
+	if written.err != nil {
+		return fmt.Errorf("writing matches: %w", written.err)
+	}
 	client.Logger.Infof("Full match read changed %d rows", written.changed)
 	failed := upcoming.failed + past.failed
 	err := errors.Join(upcoming.err, past.err)
