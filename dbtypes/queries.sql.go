@@ -11,6 +11,80 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const existingSeriesIDs = `-- name: ExistingSeriesIDs :many
+SELECT id FROM series WHERE id = ANY($1::int[])
+`
+
+func (q *Queries) ExistingSeriesIDs(ctx context.Context, ids []int32) ([]int32, error) {
+	rows, err := q.db.Query(ctx, existingSeriesIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int32
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const existingTeamIDs = `-- name: ExistingTeamIDs :many
+SELECT id FROM teams WHERE id = ANY($1::int[])
+`
+
+func (q *Queries) ExistingTeamIDs(ctx context.Context, ids []int32) ([]int32, error) {
+	rows, err := q.db.Query(ctx, existingTeamIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int32
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const existingTournamentIDs = `-- name: ExistingTournamentIDs :many
+SELECT id FROM tournaments WHERE id = ANY($1::int[])
+`
+
+// The ExistingXIDs queries return which of the given ids are stored, so a whole
+// page of matches is checked in one round trip.
+func (q *Queries) ExistingTournamentIDs(ctx context.Context, ids []int32) ([]int32, error) {
+	rows, err := q.db.Query(ctx, existingTournamentIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int32
+	for rows.Next() {
+		var id int32
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const gameExist = `-- name: GameExist :one
 SELECT COUNT(*) FROM games WHERE id = $1
 `

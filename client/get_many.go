@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -17,15 +18,20 @@ import (
 )
 
 const (
-	sortedBy   = "-modified_at"
-	Pages      = 20
-	SetupPages = 50
+	sortedBy = "-modified_at"
+	Pages    = 20
+	// MatchPages and SetupMatchPages cap the pages read from each match list, in
+	// the hourly run and at startup.
+	MatchPages      = 10
+	SetupMatchPages = 25
 	// firstPage is where Pandascore pagination starts; page=0 is an empty list.
 	firstPage = 1
 	// ReconcileBatch caps the matches ReconcileMatches refetches per run. Each
 	// costs one request against the 1k/hour quota.
-	ReconcileBatch       = 100
-	maxReconcileFailures = 3
+	ReconcileBatch = 100
+	// maxFailuresInRow stops a run of requests once Pandascore looks down, since
+	// each one can take the full request timeout to fail.
+	maxFailuresInRow = 3
 )
 
 // UpdateGames updates all games in the database.
@@ -184,72 +190,82 @@ func (client *PandaClient) GetTournaments(setup bool) error {
 	return nil
 }
 
-// Goroutine to get one page of matches. Sends the data to the channel.
-func (client *PandaClient) getMatchPage(page int, wg *sync.WaitGroup, ch chan<- pandatypes.ResultMatchLikes) {
-	polarity := 2
-	defer wg.Done()
-	reqStr := "upcoming"
-	if page%2 == 1 {
-		reqStr = "past"
-	}
-	pageMap := make(map[string]string)
-	// odd pages are past matches, even pages are upcoming matches
-	pageMap["page"] = strconv.Itoa(page/polarity + firstPage)
-	client.Logger.Debugf("Getting %s matches page %d", reqStr, pageMap["page"])
-	body, err := client.getBody([]string{matchesEndpoint, reqStr}, pageMap)
+// getMatchPage reads one page of a match list: upcoming, past or running.
+func (client *PandaClient) getMatchPage(list string, page int) (pandatypes.MatchLikes, error) {
+	body, err := client.getBody([]string{matchesEndpoint, list}, map[string]string{"page": strconv.Itoa(page)})
 	if err != nil {
-		client.Logger.Errorf("Error fetching match page %d: %v", page, err)
-		ch <- pandatypes.ResultMatchLikes{Matches: nil, Err: err}
-		return
+		client.Logger.Errorf("Error fetching %s matches page %d: %v", list, page, err)
+		return nil, err
 	}
-
 	var result pandatypes.MatchLikes
-	err = json.Unmarshal(body, &result)
-	if err != nil {
-		client.Logger.Errorf("Error unmarshalling response: %v", err)
-		ch <- pandatypes.ResultMatchLikes{Matches: nil, Err: err}
-		return
+	if err = json.Unmarshal(body, &result); err != nil {
+		client.Logger.Errorf("Error unmarshalling %s matches page %d: %v", list, page, err)
+		return nil, err
 	}
-	client.Logger.Infof("Got %d %s matches on page %d", len(result), reqStr, page)
-	// channel is bounded to the amount of pages get
-	ch <- pandatypes.ResultMatchLikes{Matches: result, Err: nil}
+	client.Logger.Debugf("Got %d %s matches on page %d", len(result), list, page)
+	return result, nil
+}
+
+// matchList is what could be read of one match list. err is the last page
+// failure, if any.
+type matchList struct {
+	matches pandatypes.MatchLikes
+	loaded  int
+	failed  int
+	err     error
+}
+
+// getMatchList reads a match list up to maxPages, stopping at the first page
+// that isn't full. A failed page is skipped, because the later ones are still
+// worth having. Pages are read one after another: Pandascore allows 60 requests
+// a minute, and a burst of parallel pages is answered with 429s.
+func (client *PandaClient) getMatchList(list string, maxPages int) matchList {
+	var result matchList
+	failuresInRow := 0
+	for i := range maxPages {
+		page, err := client.getMatchPage(list, i+firstPage)
+		if err != nil {
+			result.failed++
+			result.err = err
+			failuresInRow++
+			if failuresInRow >= maxFailuresInRow {
+				break
+			}
+			continue
+		}
+		failuresInRow = 0
+		result.loaded++
+		result.matches = append(result.matches, page...)
+		if len(page) < perPage {
+			break
+		}
+	}
+	client.Logger.Infof("Got %d %s matches from %d pages", len(result.matches), list, result.loaded)
+	return result
 }
 
 // GetMatches gets all upcoming and past matches and writes to the database.
-// @returns an error if one occurred.
+// @returns an error if no page could be read.
 func (client *PandaClient) GetMatches(setup bool) error {
 	client.Logger.Info("Getting matches")
-	var result pandatypes.MatchLikes
-	var wg sync.WaitGroup
-	var pageCount int
+	maxPages := MatchPages
 	if setup {
-		pageCount = SetupPages
-	} else {
-		pageCount = Pages
+		maxPages = SetupMatchPages
 	}
-	varChan := make(chan pandatypes.ResultMatchLikes, pageCount)
-	for i := range pageCount {
-		wg.Add(1)
-		go client.getMatchPage(i, &wg, varChan)
-	}
+	var upcoming, past matchList
+	var wg sync.WaitGroup
+	wg.Go(func() { upcoming = client.getMatchList("upcoming", maxPages) })
+	wg.Go(func() { past = client.getMatchList("past", maxPages) })
 	wg.Wait()
-	close(varChan)
-	failed := 0
-	var lastErr error
-	for res := range varChan {
-		if res.Err != nil {
-			failed++
-			lastErr = res.Err
-			continue
-		}
-		result = append(result, res.Matches...)
-	}
-	client.WriteMatches(result)
-	if failed == pageCount {
-		return fmt.Errorf("all %d match pages failed: %w", pageCount, lastErr)
+
+	client.WriteMatches(slices.Concat(upcoming.matches, past.matches))
+	failed := upcoming.failed + past.failed
+	err := errors.Join(upcoming.err, past.err)
+	if upcoming.loaded+past.loaded == 0 {
+		return fmt.Errorf("all %d match pages failed: %w", failed, err)
 	}
 	if failed > 0 {
-		client.Logger.Warnf("%d of %d match pages failed: %v", failed, pageCount, lastErr)
+		client.Logger.Warnf("%d match pages failed: %v", failed, err)
 	}
 	return nil
 }
@@ -353,17 +369,9 @@ func (client *PandaClient) GetLives() error {
 // mark running matches as over.
 func (client *PandaClient) getRunningMatches() (pandatypes.MatchLikes, error) {
 	var result pandatypes.MatchLikes
-	keys := make(map[string]string)
 	for i := range Pages {
-		keys["page"] = strconv.Itoa(i + firstPage)
-		body, err := client.getBody([]string{matchesEndpoint, "running"}, keys)
+		page, err := client.getMatchPage("running", i+firstPage)
 		if err != nil {
-			client.Logger.Errorf("Error fetching running matches: %v", err)
-			return nil, err
-		}
-		var page pandatypes.MatchLikes
-		if err = json.Unmarshal(body, &page); err != nil {
-			client.Logger.Errorf("Error unmarshalling response: %v", err)
 			return nil, err
 		}
 		result = append(result, page...)
@@ -407,7 +415,7 @@ func (client *PandaClient) ReconcileMatches() error {
 				continue
 			}
 			failures++
-			if failures >= maxReconcileFailures {
+			if failures >= maxFailuresInRow {
 				return fmt.Errorf("stopped reconciling after %d failures in a row: %w", failures, err)
 			}
 			continue

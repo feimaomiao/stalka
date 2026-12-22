@@ -94,24 +94,20 @@ func (client *PandaClient) unmarshalByFlag(body []byte, flag GetChoice) (pandaty
 
 // ensureDependencies checks and creates dependencies for the parsed entity.
 func (client *PandaClient) ensureDependencies(result pandatypes.PandaDataLike, flag GetChoice) error {
-	dep := client.getDependency(result, flag)
-	if dep == nil {
-		return nil // No dependencies to check
-	}
-
-	exists, err := client.ExistCheck(dep.id, dep.flag)
-	if err != nil {
-		client.Logger.Errorf("Error checking if %s %d exists: %v", dep.name, dep.id, err)
-		return err
-	}
-
-	if !exists {
+	for _, dep := range client.getDependencies(result, flag) {
+		exists, err := client.ExistCheck(dep.id, dep.flag)
+		if err != nil {
+			client.Logger.Errorf("Error checking if %s %d exists: %v", dep.name, dep.id, err)
+			return err
+		}
+		if exists {
+			continue
+		}
 		if err = client.GetOne(dep.id, dep.flag); err != nil {
 			client.Logger.Errorf("Error getting %s %d: %v", dep.name, dep.id, err)
 			return err
 		}
 	}
-
 	return nil
 }
 
@@ -122,45 +118,31 @@ type Dependency struct {
 	name string
 }
 
-// getDependency returns the dependency Debug for a given entity type.
-func (client *PandaClient) getDependency(result pandatypes.PandaDataLike, flag GetChoice) *Dependency {
+// getDependencies returns what must be stored before an entity of the given type,
+// in the order to fetch it.
+func (client *PandaClient) getDependencies(result pandatypes.PandaDataLike, flag GetChoice) []Dependency {
 	switch flag {
 	case FlagLeague:
 		if r, ok := result.(pandatypes.LeagueLike); ok {
-			return &Dependency{
-				id:   r.Videogame.ID,
-				flag: FlagGame,
-				name: "game",
-			}
+			return []Dependency{{id: r.Videogame.ID, flag: FlagGame, name: "game"}}
 		}
 	case FlagSeries:
 		if r, ok := result.(pandatypes.SeriesLike); ok {
-			return &Dependency{
-				id:   r.LeagueID,
-				flag: FlagLeague,
-				name: "league",
-			}
+			return []Dependency{{id: r.LeagueID, flag: FlagLeague, name: "league"}}
 		}
 	case FlagTournament:
 		if r, ok := result.(pandatypes.TournamentLike); ok {
-			return &Dependency{
-				id:   r.SerieID,
-				flag: FlagSeries,
-				name: "series",
-			}
+			return []Dependency{{id: r.SerieID, flag: FlagSeries, name: "series"}}
 		}
 	case FlagMatch:
+		// The stored tournament can still point at an older series than the match.
 		if r, ok := result.(pandatypes.MatchLike); ok {
-			return &Dependency{
-				id:   r.TournamentID,
-				flag: FlagTournament,
-				name: "tournament",
+			return []Dependency{
+				{id: r.Tournament.ID, flag: FlagTournament, name: "tournament"},
+				{id: r.Serie.ID, flag: FlagSeries, name: "series"},
 			}
 		}
-	// No dependencies for FlagGame and FlagTeam
-	case FlagTeam:
-		return nil
-	case FlagGame:
+	case FlagTeam, FlagGame:
 		return nil
 	}
 	return nil
@@ -194,70 +176,6 @@ func (client *PandaClient) GetOne(id int, flag GetChoice) error {
 		return err
 	}
 	return nil
-}
-
-// WriteMatches writes the matches to the database.
-// @param matches - the matches to write.
-func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) {
-	for _, match := range matches {
-		exists, err := client.ExistCheck(match.TournamentID, FlagTournament)
-		if err != nil {
-			client.Logger.Error(err)
-			continue
-		}
-		if !exists {
-			err = client.GetOne(match.TournamentID, FlagTournament)
-			if err != nil {
-				client.Logger.Error(err)
-				continue
-			}
-		}
-		client.Logger.Debugf("Writing match %s", match.Name)
-		row, success := match.ToRow().(pandatypes.MatchRow)
-		if !success {
-			client.Logger.Errorf("Error converting match row to match row (??), %v", row)
-			continue
-		}
-		err = row.WriteToDB(client.Ctx, client.DBConnector)
-		if err != nil {
-			client.Logger.Error(err)
-			continue
-		}
-		client.checkTeam(match)
-	}
-}
-
-// checkTeam checks if the teams in the match exist in the database.
-// @param match - the match to check.
-func (client *PandaClient) checkTeam(match pandatypes.MatchLike) {
-	if match.WinnerType != "Team" {
-		client.Logger.Debugf("Match %d is not a team match, but is a %s match", match.ID, match.WinnerType)
-		return
-	}
-	for _, opponent := range match.Opponents {
-		exists, err := client.ExistCheck(opponent.Opponent.ID, FlagTeam)
-		if err != nil {
-			client.Logger.Error(err)
-			continue
-		}
-		if !exists {
-			client.Logger.Debugf("Team %s does not exist", opponent.Opponent.Name)
-			err = pandatypes.TeamRow{
-				ID:        opponent.Opponent.ID,
-				GameID:    match.Videogame.ID,
-				Name:      opponent.Opponent.Name,
-				Acronym:   opponent.Opponent.Acronym,
-				Slug:      opponent.Opponent.Slug,
-				ImageLink: opponent.Opponent.ImageURL,
-			}.WriteToDB(client.Ctx, client.DBConnector)
-			if err != nil {
-				client.Logger.Error(err)
-				continue
-			}
-		} else {
-			client.Logger.Debugf("Team %s exists", opponent.Opponent.Name)
-		}
-	}
 }
 
 // ExistCheck checks if an entity exists in the database.

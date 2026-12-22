@@ -132,6 +132,7 @@ func main() {
 		Logger:      sugar,
 		HTTPClient:  &http.Client{Timeout: requestTimeout},
 		DBConnector: database.DBConn,
+		DB:          database.DB,
 		Run:         atomic.Int64{},
 		Ctx:         ctx,
 	}

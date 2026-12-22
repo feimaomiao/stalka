@@ -381,10 +381,6 @@ type TournamentLikes []TournamentLike
 type MatchLikes []MatchLike
 
 type TeamLikes []TeamLike
-type ResultMatchLikes struct {
-	Matches MatchLikes
-	Err     error
-}
 
 type GameRow struct {
 	ID   int

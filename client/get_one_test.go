@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 	"github.com/feimaomiao/stalka/dbtypes"
 	"github.com/feimaomiao/stalka/pandatypes"
 	"github.com/h2non/gock"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/nbio/st"
 	"github.com/pashagolub/pgxmock/v4"
 	"go.uber.org/zap/zaptest"
@@ -85,105 +83,44 @@ func TestFlagToString(t *testing.T) {
 	}
 }
 
-func TestGetDependency(t *testing.T) {
-	client := &PandaClient{}
-	nilDependency := (*Dependency)(nil)
+func TestGetDependencies(t *testing.T) {
+	var league pandatypes.LeagueLike
+	league.Videogame.ID = 123
+	var match pandatypes.MatchLike
+	match.Tournament.ID = 1000
+	match.Serie.ID = 100
 
-	t.Run("League dependency - Game", func(t *testing.T) {
-		league := pandatypes.LeagueLike{
-			Videogame: struct {
-				ID             int    `json:"id"`
-				Name           string `json:"name"`
-				CurrentVersion string `json:"current_version"`
-				Slug           string `json:"slug"`
-			}{
-				ID:   123,
-				Name: "Counter-Strike 2",
-				Slug: "cs2",
+	cases := []struct {
+		name   string
+		entity pandatypes.PandaDataLike
+		flag   GetChoice
+		want   []Dependency
+	}{
+		{"league needs its game", league, FlagLeague, []Dependency{{id: 123, flag: FlagGame, name: "game"}}},
+		{
+			"series needs its league", pandatypes.SeriesLike{LeagueID: 456}, FlagSeries,
+			[]Dependency{{id: 456, flag: FlagLeague, name: "league"}},
+		},
+		{
+			"tournament needs its series", pandatypes.TournamentLike{SerieID: 789}, FlagTournament,
+			[]Dependency{{id: 789, flag: FlagSeries, name: "series"}},
+		},
+		{
+			"match needs its tournament, then its series", match, FlagMatch,
+			[]Dependency{
+				{id: 1000, flag: FlagTournament, name: "tournament"},
+				{id: 100, flag: FlagSeries, name: "series"},
 			},
-		}
-
-		dep := client.getDependency(league, FlagLeague)
-		st.Reject(t, dep, nilDependency)
-		st.Expect(t, dep.id, 123)
-		st.Expect(t, dep.flag, FlagGame)
-		st.Expect(t, dep.name, "game")
-	})
-
-	t.Run("Series dependency - League", func(t *testing.T) {
-		series := pandatypes.SeriesLike{
-			LeagueID: 456,
-		}
-
-		dep := client.getDependency(series, FlagSeries)
-		st.Reject(t, dep, nilDependency)
-		st.Expect(t, dep.id, 456)
-		st.Expect(t, dep.flag, FlagLeague)
-		st.Expect(t, dep.name, "league")
-	})
-
-	t.Run("Tournament dependency - Series", func(t *testing.T) {
-		tournament := pandatypes.TournamentLike{
-			SerieID: 789,
-		}
-
-		dep := client.getDependency(tournament, FlagTournament)
-
-		st.Reject(t, dep, nilDependency)
-		st.Expect(t, dep.id, 789)
-		st.Expect(t, dep.flag, FlagSeries)
-		st.Expect(t, dep.name, "series")
-	})
-
-	t.Run("Match dependency - Tournament", func(t *testing.T) {
-		match := pandatypes.MatchLike{
-			TournamentID: 101112,
-		}
-
-		dep := client.getDependency(match, FlagMatch)
-
-		st.Reject(t, dep, nilDependency)
-		st.Expect(t, dep.id, 101112)
-		st.Expect(t, dep.flag, FlagTournament)
-		st.Expect(t, dep.name, "tournament")
-	})
-
-	t.Run("Game - no dependency", func(t *testing.T) {
-		game := pandatypes.GameLike{
-			ID:   1,
-			Name: "Counter-Strike 2",
-			Slug: "cs2",
-		}
-
-		dep := client.getDependency(game, FlagGame)
-
-		st.Expect(t, dep, nilDependency)
-	})
-
-	t.Run("Team - no dependency", func(t *testing.T) {
-		team := pandatypes.TeamLike{
-			ID:      500,
-			Name:    "Team Liquid",
-			Acronym: "TL",
-		}
-
-		dep := client.getDependency(team, FlagTeam)
-
-		st.Expect(t, dep, nilDependency)
-	})
-
-	t.Run("Invalid type assertion", func(t *testing.T) {
-		// Pass wrong type for the flag
-		game := pandatypes.GameLike{
-			ID:   1,
-			Name: "Counter-Strike 2",
-		}
-
-		// This should return nil because GameLike cannot be asserted as LeagueLike
-		dep := client.getDependency(game, FlagLeague)
-
-		st.Expect(t, dep, nilDependency)
-	})
+		},
+		{"game needs nothing", pandatypes.GameLike{ID: 1}, FlagGame, nil},
+		{"team needs nothing", pandatypes.TeamLike{ID: 500}, FlagTeam, nil},
+		{"type that doesn't fit the flag", pandatypes.GameLike{ID: 1}, FlagLeague, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st.Expect(t, (&PandaClient{}).getDependencies(tc.entity, tc.flag), tc.want)
+		})
+	}
 }
 
 func TestUnmarshalByFlag(t *testing.T) {
@@ -686,165 +623,6 @@ func TestGetOne(t *testing.T) {
 		err = client.GetOne(34, FlagGame)
 		st.Reject(t, err, nil)
 	})
-}
-
-func TestWriteMatchesErrorPaths(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
-
-	client := &PandaClient{
-		BaseURL:     "",
-		Pandasecret: "",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         context.Background(),
-	}
-
-	t.Run("Error - Tournament ExistCheck fails", func(t *testing.T) {
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		var match pandatypes.MatchLike
-		err = json.Unmarshal(matchData, &match)
-		st.Assert(t, err, nil)
-
-		matches := pandatypes.MatchLikes{match}
-
-		// Mock TournamentExist error
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.TournamentID)).
-			WillReturnError(fmt.Errorf("database error"))
-
-		client.WriteMatches(matches)
-		// Should continue on error, no assertion needed
-	})
-
-	t.Run("Error - Tournament doesn't exist and GetOne fails", func(t *testing.T) {
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		var match pandatypes.MatchLike
-		err = json.Unmarshal(matchData, &match)
-		st.Assert(t, err, nil)
-
-		matches := pandatypes.MatchLikes{match}
-
-		// Mock that tournament doesn't exist
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.TournamentID)).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(0)))
-
-		// GetOne will fail because there's no HTTP mock
-		client.WriteMatches(matches)
-		// Should continue on error, no assertion needed
-	})
-
-	t.Run("Error - WriteToDB fails", func(t *testing.T) {
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		var match pandatypes.MatchLike
-		err = json.Unmarshal(matchData, &match)
-		st.Assert(t, err, nil)
-
-		matches := pandatypes.MatchLikes{match}
-
-		// Mock that tournament exists
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.TournamentID)).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
-		// Mock WriteToDB error
-		mockDB.ExpectExec("INSERT INTO matches").
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-			WillReturnError(fmt.Errorf("database error"))
-
-		client.WriteMatches(matches)
-		// Should continue on error, no assertion needed
-	})
-}
-
-func TestCheckTeam(t *testing.T) {
-	//create logger
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
-
-	client := &PandaClient{
-		BaseURL:     "",
-		Pandasecret: "",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         t.Context(),
-	}
-
-	//setup MatchLike material by opening static/fetch_data/matches.json
-	matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-	st.Assert(t, err, nil)
-	pdDataLike, err := client.unmarshalByFlag(matchData, FlagMatch)
-	st.Assert(t, err, nil)
-	st.Reject(t, pdDataLike, nil)
-	match, ok := pdDataLike.(pandatypes.MatchLike)
-	st.Assert(t, ok, true)
-	st.Reject(t, match, nil)
-	//we first run the test where the winner type is not a team
-	match.WinnerType = "Player"
-	// this has no outputs
-	client.checkTeam(match)
-	r := recover()
-	st.Expect(t, r, nil)
-	match, ok = pdDataLike.(pandatypes.MatchLike)
-	st.Assert(t, ok, true)
-	st.Reject(t, match, nil)
-
-	// we first set two cases where the request errors
-	cancelContext, cancel := context.WithCancel(context.Background())
-	client.Ctx = cancelContext
-	// the first case fails because the client.ExistCheck fails (out of range)
-	match.Opponents[0].Opponent.ID = math.MaxInt32 + 1
-	client.checkTeam(match)
-	r = recover()
-	st.Expect(t, r, nil)
-	match.Opponents[0].Opponent.ID = 1
-
-	mockDB.ExpectQuery("SELECT COUNT").WithArgs(int32(1)).
-		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int32(1)))
-	mockDB.ExpectQuery("SELECT COUNT").WithArgs(int32(match.Opponents[1].Opponent.ID)).
-		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int32(0)))
-	client.checkTeam(match)
-	cancel()
-	r = recover()
-	st.Expect(t, r, nil)
-	st.Expect(t, mockDB.ExpectationsWereMet(), nil)
-
-	client.Ctx = context.Background()
-	match = pdDataLike.(pandatypes.MatchLike)
-	mockDB.ExpectQuery("SELECT COUNT").WithArgs(int32(1)).
-		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int32(1)))
-	mockDB.ExpectQuery("SELECT COUNT").WithArgs(int32(match.Opponents[1].Opponent.ID)).
-		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int32(0)))
-	mockDB.ExpectExec("INSERT INTO teams").
-		WithArgs(
-			int32(match.Opponents[1].Opponent.ID),
-			match.Opponents[1].Opponent.Name,
-			pgtype.Text{String: match.Opponents[1].Opponent.Slug, Valid: match.Opponents[1].Opponent.Slug != ""},
-			pgtype.Text{String: match.Opponents[1].Opponent.Acronym,
-				Valid: match.Opponents[1].Opponent.Acronym != ""},
-			pgtype.Text{String: match.Opponents[1].Opponent.ImageURL, Valid: match.Opponents[1].Opponent.ImageURL != ""},
-			int32(match.Videogame.ID)).
-		WillReturnResult(pgxmock.NewResult("INSERT", 1))
-	t.Log(match.Opponents)
-	client.checkTeam(match)
-	r = recover()
-	st.Expect(t, r, nil)
-	st.Expect(t, mockDB.ExpectationsWereMet(), nil)
 }
 
 // A body that fails to parse must surface as an error. GetOne used to carry on

@@ -50,8 +50,10 @@ type PandaClient struct {
 	Logger      *zap.SugaredLogger
 	HTTPClient  *http.Client
 	DBConnector *dbtypes.Queries
-	Run         atomic.Int64
-	Ctx         context.Context
+	// DB is the pool behind DBConnector, for writes that go out as one batch.
+	DB  BatchDB
+	Run atomic.Int64
+	Ctx context.Context
 }
 
 // Startup performs the initial setup for the PandaClient, which includes
