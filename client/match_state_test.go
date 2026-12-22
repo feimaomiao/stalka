@@ -18,19 +18,48 @@ const (
 	reconcileSelect = "SELECT id FROM MATCHES"
 	removedUpdate   = "UPDATE MATCHES SET status = 'removed'"
 	liveUpdate      = "UPDATE MATCHES SET is_live"
-	matchBody       = `{"id": 5, "name": "M", "status": "finished", "tournament_id": 1000,
+	matchBody       = `{"id": 5, "name": "M", "status": "finished", "tournament": {"id": 1000}, "serie": {"id": 100},
 		"number_of_games": 3, "scheduled_at": "2026-05-01T14:00:00Z", "end_at": "2026-05-01T16:00:00Z"}`
 )
 
-func expectMatchWrite(mockDB pgxmock.PgxPoolIface) {
-	mockDB.ExpectQuery("SELECT COUNT").
-		WithArgs(int32(1000)).
-		WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
+func anyMatchArgs() []interface{} {
 	args := make([]interface{}, 20)
 	for i := range args {
 		args[i] = pgxmock.AnyArg()
 	}
-	mockDB.ExpectExec("INSERT INTO matches").WithArgs(args...).WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	return args
+}
+
+// expectMatchWrite expects one match written on its own, as GetOne does.
+func expectMatchWrite(mockDB pgxmock.PgxPoolIface) {
+	for _, parent := range []int32{1000, 100} {
+		mockDB.ExpectQuery("SELECT COUNT").
+			WithArgs(parent).
+			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
+	}
+	mockDB.ExpectExec("INSERT INTO matches").WithArgs(anyMatchArgs()...).
+		WillReturnResult(pgxmock.NewResult("INSERT", 1))
+}
+
+// expectMatchBatch expects n matches with stored parents written in one batch.
+func expectMatchBatch(mockDB pgxmock.PgxPoolIface, n int) {
+	mockDB.ExpectQuery("SELECT id FROM tournaments").WithArgs([]int32{1000}).
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int32(1000)))
+	mockDB.ExpectQuery("SELECT id FROM series").WithArgs([]int32{100}).
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int32(100)))
+	batch := mockDB.ExpectBatch()
+	for range n {
+		batch.ExpectExec("INSERT INTO matches").WithArgs(anyMatchArgs()...).
+			WillReturnResult(pgxmock.NewResult("INSERT", 1))
+	}
+}
+
+func fullMatchPage() string {
+	rows := make([]string, perPage)
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"id": %d, "tournament": {"id": 1000}, "serie": {"id": 100}, "number_of_games": 1}`, i+1)
+	}
+	return "[" + strings.Join(rows, ",") + "]"
 }
 
 func expectReconcileIDs(mockDB pgxmock.PgxPoolIface, ids ...int32) {
@@ -123,8 +152,8 @@ func TestStartupRunsEveryStep(t *testing.T) {
 
 	st.Reject(t, client.Startup(), nil)
 	// One request each for games, leagues, series, tournaments, teams and lives,
-	// plus the concurrent match pages.
-	st.Expect(t, client.Run.Load(), int64(6+SetupPages))
+	// plus both match lists giving up.
+	st.Expect(t, client.Run.Load(), int64(6+2*maxFailuresInRow))
 }
 
 func TestGetLivesRefreshesEndedMatch(t *testing.T) {
@@ -165,23 +194,13 @@ func TestGetLivesRefreshesEndedMatch(t *testing.T) {
 }
 
 func TestGetLivesPagination(t *testing.T) {
-	fullPage := func() string {
-		rows := make([]string, perPage)
-		for i := range rows {
-			rows[i] = fmt.Sprintf(`{"id": %d, "tournament_id": 1000, "number_of_games": 1}`, i+1)
-		}
-		return "[" + strings.Join(rows, ",") + "]"
-	}
-
 	t.Run("a full page reads the next one", func(t *testing.T) {
 		client, mockDB := newLivesClient(t)
 		gock.New(livesTestBaseURL).Get("/matches/running/").MatchParam("page", "1").
-			Reply(http.StatusOK).BodyString(fullPage())
+			Reply(http.StatusOK).BodyString(fullMatchPage())
 		gock.New(livesTestBaseURL).Get("/matches/running/").MatchParam("page", "2").
-			Reply(http.StatusOK).BodyString(`[{"id": 101, "tournament_id": 1000, "number_of_games": 1}]`)
-		for range perPage + 1 {
-			expectMatchWrite(mockDB)
-		}
+			Reply(http.StatusOK).BodyString(`[{"id": 101, "tournament": {"id": 1000}, "serie": {"id": 100}}]`)
+		expectMatchBatch(mockDB, perPage+1)
 		want := make([]int32, perPage+1)
 		for i := range want {
 			want[i] = int32(i + 1)
@@ -197,7 +216,7 @@ func TestGetLivesPagination(t *testing.T) {
 	t.Run("a failed page leaves is_live alone", func(t *testing.T) {
 		client, mockDB := newLivesClient(t)
 		gock.New(livesTestBaseURL).Get("/matches/running/").MatchParam("page", "1").
-			Reply(http.StatusOK).BodyString(fullPage())
+			Reply(http.StatusOK).BodyString(fullMatchPage())
 		gock.New(livesTestBaseURL).Get("/matches/running/").MatchParam("page", "2").
 			Reply(http.StatusForbidden)
 
@@ -210,7 +229,7 @@ func TestGetLivesPagination(t *testing.T) {
 func TestGetLivesSkipsFinishedMatch(t *testing.T) {
 	client, mockDB := newLivesClient(t)
 	gock.New(livesTestBaseURL).Get("/matches/running/").Reply(http.StatusOK).BodyString("[" + matchBody + "]")
-	expectMatchWrite(mockDB)
+	expectMatchBatch(mockDB, 1)
 	mockDB.ExpectQuery(liveUpdate).WithArgs([]int32{}).WillReturnRows(pgxmock.NewRows([]string{"id", "is_live"}))
 
 	st.Expect(t, client.GetLives(), nil)

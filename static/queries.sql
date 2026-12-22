@@ -122,6 +122,16 @@ SELECT COUNT(*) FROM matches WHERE id = $1;
 -- name: TeamExist :one
 SELECT COUNT(*) FROM teams WHERE id = $1;
 
+-- The ExistingXIDs queries return which of the given ids are stored, so a whole
+-- page of matches is checked in one round trip.
+-- name: ExistingTournamentIDs :many
+SELECT id FROM tournaments WHERE id = ANY(sqlc.arg(ids)::int[]);
+
+-- name: ExistingSeriesIDs :many
+SELECT id FROM series WHERE id = ANY(sqlc.arg(ids)::int[]);
+
+-- name: ExistingTeamIDs :many
+SELECT id FROM teams WHERE id = ANY(sqlc.arg(ids)::int[]);
 
 -- name: GetAllGames :many
 SELECT id, name, slug FROM games WHERE (id != 14) ORDER BY id ASC;

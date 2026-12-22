@@ -67,10 +67,12 @@ writer_password=your_database_password
 
 ### Page Limits
 
-- **Regular Updates**: 20 pages per entity type
-- **Setup Mode**: 60 pages for comprehensive initial data
+- **Regular Updates**: up to 10 pages each of upcoming and past matches, 1 page per other entity type
+- **Setup Mode**: up to 25 pages each of upcoming and past matches, 20 pages per other entity type
 
-We note that pandaAPI has a 1k/hour limit, and this should not be reached under any circumstance.
+Match lists stop at the first page that isn't full.
+
+PandaScore's free tier allows 1,000 requests per hour and 60 per minute, and answers anything over with a 429.
 
 ## API Data Sources
 

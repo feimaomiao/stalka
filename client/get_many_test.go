@@ -261,177 +261,115 @@ func TestGetTournaments(t *testing.T) {
 }
 
 func TestGetMatchPage(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
+	const path = "/matches/upcoming/"
+	cases := []struct {
+		name    string
+		reply   func()
+		want    int
+		wantErr bool
+	}{
+		{
+			name: "reads the page",
+			reply: func() {
+				gock.New(livesTestBaseURL).Get(path).MatchParam("page", "3").
+					Reply(http.StatusOK).BodyString("[" + matchBody + "]")
+			},
+			want: 1,
+		},
+		{
+			name:    "non-200 is an error",
+			reply:   func() { gock.New(livesTestBaseURL).Get(path).Reply(http.StatusForbidden) },
+			wantErr: true,
+		},
+		{
+			name:    "invalid JSON is an error",
+			reply:   func() { gock.New(livesTestBaseURL).Get(path).Reply(http.StatusOK).BodyString("invalid json") },
+			wantErr: true,
+		},
+		{
+			name:    "transport failure is an error",
+			reply:   func() { gock.New(livesTestBaseURL).Get(path).ReplyError(io.ErrUnexpectedEOF) },
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newLivesClient(t)
+			tc.reply()
 
-	client := &PandaClient{
-		BaseURL:     "https://api.pandascore.io",
-		Pandasecret: "fakesecret",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         context.Background(),
+			matches, err := client.getMatchPage("upcoming", 3)
+			st.Expect(t, err != nil, tc.wantErr)
+			st.Expect(t, len(matches), tc.want)
+			st.Expect(t, gock.IsDone(), true)
+		})
+	}
+}
+
+// Pages are 1-indexed: asking for page=0 returns nothing, so a list that starts
+// there silently does no work.
+func TestGetMatchList(t *testing.T) {
+	const path = "/matches/past/"
+	reply := func(page int) *gock.Response {
+		// gock matches params as regular expressions, so anchor page 1 against 10.
+		return gock.New(livesTestBaseURL).Get(path).MatchParam("page", "^"+strconv.Itoa(page)+"$").Reply(http.StatusOK)
+	}
+	fail := func(page int) {
+		gock.New(livesTestBaseURL).Get(path).MatchParam("page", "^"+strconv.Itoa(page)+"$").Reply(http.StatusForbidden)
 	}
 
-	t.Run("Success - getMatchPage for upcoming matches (even page)", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
+	t.Run("stops at the first page that isn't full", func(t *testing.T) {
+		client, _ := newLivesClient(t)
+		reply(1).BodyString(fullMatchPage())
+		reply(2).BodyString("[" + matchBody + "]")
 
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		gock.New("https://api.pandascore.io").
-			Get("/matches/upcoming").
-			MatchParam("page", "1").
-			Reply(200).
-			BodyString("[" + string(matchData) + "]")
-
-		var wg sync.WaitGroup
-		ch := make(chan pandatypes.ResultMatchLikes, 1)
-
-		wg.Add(1)
-		client.getMatchPage(0, &wg, ch)
-		wg.Wait()
-		close(ch)
-
-		result := <-ch
-		st.Expect(t, result.Err, nil)
-		st.Reject(t, result.Matches, nil)
-		st.Expect(t, len(result.Matches) > 0, true)
+		list := client.getMatchList("past", MatchPages)
+		st.Expect(t, len(list.matches), perPage+1)
+		st.Expect(t, client.Run.Load(), int64(2))
+		st.Expect(t, gock.IsDone(), true)
 	})
 
-	t.Run("Success - getMatchPage for past matches (odd page)", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
+	t.Run("stops at the page cap", func(t *testing.T) {
+		client, _ := newLivesClient(t)
+		reply(1).BodyString(fullMatchPage())
+		reply(2).BodyString(fullMatchPage())
 
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		gock.New("https://api.pandascore.io").
-			Get("/matches/past").
-			MatchParam("page", "1").
-			Reply(200).
-			BodyString("[" + string(matchData) + "]")
-
-		var wg sync.WaitGroup
-		ch := make(chan pandatypes.ResultMatchLikes, 1)
-
-		wg.Add(1)
-		client.getMatchPage(1, &wg, ch)
-		wg.Wait()
-		close(ch)
-
-		result := <-ch
-		st.Expect(t, result.Err, nil)
-		st.Reject(t, result.Matches, nil)
-		st.Expect(t, len(result.Matches) > 0, true)
+		list := client.getMatchList("past", 2)
+		st.Expect(t, len(list.matches), 2*perPage)
+		st.Expect(t, client.Run.Load(), int64(2))
 	})
 
-	t.Run("Error - Non-200 status code", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
+	t.Run("a failed page doesn't lose the next one", func(t *testing.T) {
+		client, _ := newLivesClient(t)
+		fail(1)
+		reply(2).BodyString("[" + matchBody + "]")
 
-		gock.New("https://api.pandascore.io").
-			Get("/matches/upcoming").
-			Reply(404)
-
-		var wg sync.WaitGroup
-		ch := make(chan pandatypes.ResultMatchLikes, 1)
-
-		wg.Add(1)
-		client.getMatchPage(0, &wg, ch)
-		wg.Wait()
-		close(ch)
-
-		result := <-ch
-		// Note: The implementation has a bug where err is nil on non-200 status
-		// but Matches is still an empty slice
-		st.Expect(t, len(result.Matches), 0)
+		list := client.getMatchList("past", MatchPages)
+		st.Expect(t, len(list.matches), 1)
+		st.Expect(t, list.loaded, 1)
+		st.Expect(t, list.failed, 1)
+		st.Reject(t, list.err, nil)
 	})
 
-	t.Run("Error - Invalid JSON response", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
+	t.Run("gives up when every page fails", func(t *testing.T) {
+		client, _ := newLivesClient(t)
+		gock.New(livesTestBaseURL).Get(path).Persist().Reply(http.StatusForbidden)
 
-		gock.New("https://api.pandascore.io").
-			Get("/matches/upcoming").
-			Reply(200).
-			BodyString("invalid json")
-
-		var wg sync.WaitGroup
-		ch := make(chan pandatypes.ResultMatchLikes, 1)
-
-		wg.Add(1)
-		client.getMatchPage(0, &wg, ch)
-		wg.Wait()
-		close(ch)
-
-		result := <-ch
-		st.Reject(t, result.Err, nil)
-		st.Expect(t, len(result.Matches), 0)
+		list := client.getMatchList("past", MatchPages)
+		st.Expect(t, list.loaded, 0)
+		st.Expect(t, client.Run.Load(), int64(maxFailuresInRow))
 	})
 }
 
-func TestGetMatches(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
+func TestGetMatchesWritesBothLists(t *testing.T) {
+	client, mockDB := newLivesClient(t)
+	gock.New(livesTestBaseURL).Get("/matches/upcoming/").Reply(http.StatusOK).BodyString("[" + matchBody + "]")
+	gock.New(livesTestBaseURL).Get("/matches/past/").Reply(http.StatusOK).
+		BodyString("[" + strings.Replace(matchBody, `"id": 5`, `"id": 6`, 1) + "]")
+	expectMatchBatch(mockDB, 2)
 
-	client := &PandaClient{
-		BaseURL:     "https://api.pandascore.io",
-		Pandasecret: "fakesecret",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         context.Background(),
-	}
-
-	t.Run("Success - GetMatches with setup=false", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
-
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		var matchResponse pandatypes.MatchLike
-		err = json.Unmarshal(matchData, &matchResponse)
-		st.Assert(t, err, nil)
-
-		// Mock both upcoming and past matches endpoints for all pages
-		for i := 0; i < Pages; i++ {
-			if i%2 == 0 {
-				gock.New("https://api.pandascore.io").
-					Get("/matches/upcoming").
-					MatchParam("page", strings.Join([]string{}, "")).
-					Reply(200).
-					BodyString("[" + string(matchData) + "]")
-			} else {
-				gock.New("https://api.pandascore.io").
-					Get("/matches/past").
-					Reply(200).
-					BodyString("[" + string(matchData) + "]")
-			}
-		}
-
-		// Mock database expectations for tournament existence check and match write
-		for i := 0; i < Pages; i++ {
-			mockDB.ExpectQuery("SELECT COUNT").
-				WithArgs(int32(matchResponse.TournamentID)).
-				WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
-			mockDB.ExpectExec("INSERT INTO matches").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-				WillReturnResult(pgxmock.NewResult("INSERT", 1))
-		}
-
-		err = client.GetMatches(false)
-		st.Expect(t, err, nil)
-	})
+	st.Expect(t, client.GetMatches(false), nil)
+	st.Expect(t, gock.IsDone(), true)
+	st.Expect(t, mockDB.ExpectationsWereMet(), nil)
 }
 
 func TestGetTeams(t *testing.T) {
@@ -496,99 +434,12 @@ func TestGetTeams(t *testing.T) {
 	})
 }
 
-func TestWriteMatches(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
-
-	client := &PandaClient{
-		BaseURL:     "https://api.pandascore.io",
-		Pandasecret: "fakesecret",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         context.Background(),
-	}
-
-	t.Run("Success - WriteMatches with existing tournament", func(t *testing.T) {
-		matchData, err := os.ReadFile("../static/fetch_data/matches.json")
-		st.Assert(t, err, nil)
-
-		var match pandatypes.MatchLike
-		err = json.Unmarshal(matchData, &match)
-		st.Assert(t, err, nil)
-
-		matches := pandatypes.MatchLikes{match}
-
-		// Mock TournamentExist to return that tournament exists
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.TournamentID)).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
-		mockDB.ExpectExec("INSERT INTO matches").
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Expect team checks for both teams
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.Opponents[0].Opponent.ID)).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
-		mockDB.ExpectQuery("SELECT COUNT").
-			WithArgs(int32(match.Opponents[1].Opponent.ID)).
-			WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
-		client.WriteMatches(matches)
-		st.Expect(t, mockDB.ExpectationsWereMet(), nil)
-	})
-}
-
 func TestConstants(t *testing.T) {
 	// Test that the constants have the expected values
 	st.Expect(t, sortedBy, "-modified_at")
 	st.Expect(t, Pages, 20)
-	st.Expect(t, SetupPages, 50)
-}
-
-func TestGetMatchPageReadError(t *testing.T) {
-	logger := zaptest.NewLogger(t).Sugar()
-	mockDB, err := pgxmock.NewPool()
-	st.Assert(t, err, nil)
-	defer mockDB.Close()
-	mockQueries := dbtypes.New(mockDB)
-
-	client := &PandaClient{
-		BaseURL:     "https://api.pandascore.io",
-		Pandasecret: "fakesecret",
-		Logger:      logger,
-		HTTPClient:  &http.Client{},
-		DBConnector: mockQueries,
-		Ctx:         context.Background(),
-	}
-
-	t.Run("Error - Non-200 status code", func(t *testing.T) {
-		gock.InterceptClient(client.HTTPClient)
-		defer gock.Off()
-
-		gock.New("https://api.pandascore.io").
-			Get("/matches/upcoming").
-			Reply(404)
-
-		var wg sync.WaitGroup
-		ch := make(chan pandatypes.ResultMatchLikes, 1)
-
-		wg.Add(1)
-		client.getMatchPage(0, &wg, ch)
-		wg.Wait()
-		close(ch)
-
-		result := <-ch
-		// Note: The implementation has a bug where err is nil on non-200 status
-		// but Matches is still an empty slice
-		st.Expect(t, len(result.Matches), 0)
-	})
+	st.Expect(t, MatchPages, 10)
+	st.Expect(t, SetupMatchPages, 25)
 }
 
 const livesTestBaseURL = "https://api.pandascore.test/"
@@ -604,6 +455,7 @@ func newLivesClient(t *testing.T) (*PandaClient, pgxmock.PgxPoolIface) {
 		Logger:      zap.NewNop().Sugar(),
 		HTTPClient:  &http.Client{},
 		DBConnector: dbtypes.New(mockDB),
+		DB:          mockDB,
 		Ctx:         context.Background(),
 	}
 	gock.InterceptClient(client.HTTPClient)
@@ -613,10 +465,10 @@ func newLivesClient(t *testing.T) (*PandaClient, pgxmock.PgxPoolIface) {
 
 func TestGetLives(t *testing.T) {
 	const running = `[
-		{"id": 1, "name": "Live 1", "tournament_id": 1000, "number_of_games": 3,
-		 "scheduled_at": "2026-05-01T14:00:00Z"},
-		{"id": 2, "name": "Live 2", "tournament_id": 1000, "number_of_games": 3,
-		 "scheduled_at": "2026-05-01T15:00:00Z"}
+		{"id": 1, "name": "Live 1", "tournament": {"id": 1000}, "serie": {"id": 100},
+		 "number_of_games": 3, "scheduled_at": "2026-05-01T14:00:00Z"},
+		{"id": 2, "name": "Live 2", "tournament": {"id": 1000}, "serie": {"id": 100},
+		 "number_of_games": 3, "scheduled_at": "2026-05-01T15:00:00Z"}
 	]`
 
 	t.Run("Success - syncs is_live to the running ids", func(t *testing.T) {
@@ -626,17 +478,7 @@ func TestGetLives(t *testing.T) {
 			MatchHeader("Authorization", "Bearer test_secret").
 			Reply(http.StatusOK).
 			BodyString(running)
-		for range 2 {
-			mockDB.ExpectQuery("SELECT COUNT").
-				WithArgs(int32(1000)).
-				WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(int64(1)))
-			mockDB.ExpectExec("INSERT INTO matches").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-				WillReturnResult(pgxmock.NewResult("INSERT", 1))
-		}
+		expectMatchBatch(mockDB, 2)
 		mockDB.ExpectQuery("UPDATE MATCHES SET is_live").
 			WithArgs([]int32{1, 2}).
 			WillReturnRows(pgxmock.NewRows([]string{"id", "is_live"}).AddRow(int32(1), true).AddRow(int32(2), true))
@@ -676,69 +518,6 @@ func TestGetLives(t *testing.T) {
 
 		st.Reject(t, client.GetLives(), nil)
 	})
-}
-
-func TestGetMatchPageTransportError(t *testing.T) {
-	client, _ := newLivesClient(t)
-	gock.New(livesTestBaseURL).Get("/matches/upcoming/").ReplyError(io.ErrUnexpectedEOF)
-
-	var wg sync.WaitGroup
-	ch := make(chan pandatypes.ResultMatchLikes, 1)
-	wg.Add(1)
-	client.getMatchPage(0, &wg, ch)
-	wg.Wait()
-
-	result := <-ch
-	st.Reject(t, result.Err, nil)
-	st.Expect(t, len(result.Matches), 0)
-}
-
-func TestGetMatchPageNon200IsAnError(t *testing.T) {
-	client, _ := newLivesClient(t)
-	gock.New(livesTestBaseURL).Get("/matches/upcoming/").Reply(http.StatusForbidden)
-
-	var wg sync.WaitGroup
-	ch := make(chan pandatypes.ResultMatchLikes, 1)
-	wg.Add(1)
-	client.getMatchPage(0, &wg, ch)
-	wg.Wait()
-
-	st.Reject(t, (<-ch).Err, nil)
-}
-
-// Pages are 1-indexed: asking for page=0 returns nothing, so a refresh that
-// starts there silently does no work.
-func TestMatchPagesStartAtOne(t *testing.T) {
-	cases := []struct {
-		name     string
-		page     int
-		endpoint string
-		want     string
-	}{
-		{name: "first upcoming", page: 0, endpoint: "/matches/upcoming/", want: "1"},
-		{name: "first past", page: 1, endpoint: "/matches/past/", want: "1"},
-		{name: "second upcoming", page: 2, endpoint: "/matches/upcoming/", want: "2"},
-		{name: "second past", page: 3, endpoint: "/matches/past/", want: "2"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			client, _ := newLivesClient(t)
-			gock.New(livesTestBaseURL).
-				Get(tc.endpoint).
-				MatchParam("page", tc.want).
-				Reply(http.StatusOK).
-				BodyString("[]")
-
-			var wg sync.WaitGroup
-			ch := make(chan pandatypes.ResultMatchLikes, 1)
-			wg.Add(1)
-			client.getMatchPage(tc.page, &wg, ch)
-			wg.Wait()
-
-			st.Expect(t, (<-ch).Err, nil)
-			st.Expect(t, gock.IsDone(), true)
-		})
-	}
 }
 
 // Every bulk fetcher must send sort and page, and setup must walk distinct

@@ -9,6 +9,11 @@ import (
 )
 
 type Querier interface {
+	ExistingSeriesIDs(ctx context.Context, ids []int32) ([]int32, error)
+	ExistingTeamIDs(ctx context.Context, ids []int32) ([]int32, error)
+	// The ExistingXIDs queries return which of the given ids are stored, so a whole
+	// page of matches is checked in one round trip.
+	ExistingTournamentIDs(ctx context.Context, ids []int32) ([]int32, error)
 	GameExist(ctx context.Context, id int32) (int64, error)
 	GetAllGames(ctx context.Context) ([]Game, error)
 	GetLeaguesByGameID(ctx context.Context, gameID int32) ([]League, error)

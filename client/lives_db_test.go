@@ -59,6 +59,7 @@ func newDBClient(t *testing.T) *PandaClient {
 		Logger:      zap.NewNop().Sugar(),
 		HTTPClient:  &http.Client{},
 		DBConnector: dbtypes.New(pool),
+		DB:          pool,
 		Ctx:         context.Background(),
 	}
 	gock.InterceptClient(client.HTTPClient)
