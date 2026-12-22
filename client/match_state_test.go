@@ -151,9 +151,9 @@ func TestStartupRunsEveryStep(t *testing.T) {
 	gock.New(livesTestBaseURL).Persist().Reply(http.StatusForbidden)
 
 	st.Reject(t, client.Startup(), nil)
-	// One request each for games, leagues, series, tournaments, teams and lives,
-	// plus both match lists giving up.
-	st.Expect(t, client.Run.Load(), int64(6+2*maxFailuresInRow))
+	// One request each for games, leagues, series, tournaments and teams, plus both
+	// match lists giving up.
+	st.Expect(t, client.Run.Load(), int64(5+2*maxFailuresInRow))
 }
 
 func TestGetLivesRefreshesEndedMatch(t *testing.T) {

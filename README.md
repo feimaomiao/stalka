@@ -28,7 +28,7 @@ Stalka is a Go-based data aggregation service designed to collect esports tourna
 
 1. **Initial Setup**: Fetches comprehensive data across all categories
 2. **Periodic Updates**:
-   - Matches updated every hour
+   - Live and changed matches read every minute
    - Full data refresh every 24 hours
 3. **Dependency Resolution**: Automatically fetches missing related entities
 4. **Database Storage**: Upserts data with conflict resolution
@@ -62,8 +62,11 @@ writer_password=your_database_password
 
 ### Fetch Intervals
 
-- **Matches**: Every hour (configurable via `matchTicker`)
-- **Full Refresh**: Every 24 hours (configurable via `setupTicker`)
+- **Live and changed matches**: Every minute (`pollInterval` in `main.go`)
+- **Reconcile** (matches past their start that never settled): Every hour
+- **Refresh** (all other entities, and the whole match window): Every 24 hours and on start
+
+An empty database, or one whose newest match change is over a week old, gets the full setup on start instead.
 
 ### Page Limits
 

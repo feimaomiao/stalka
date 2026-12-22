@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"time"
 
 	"github.com/feimaomiao/stalka/dbtypes"
 	"github.com/feimaomiao/stalka/pandatypes"
@@ -30,20 +31,37 @@ func (q batchQueue) Exec(_ context.Context, sql string, args ...any) (pgconn.Com
 	return pgconn.CommandTag{}, nil
 }
 
+// WriteResult is what came of writing some matches.
+type WriteResult struct {
+	// changed counts the rows a batch inserted or updated. Rows that already
+	// matched don't count.
+	changed int64
+	// missed holds the modified_at of every match that wasn't written, so the
+	// change poll knows how far back to ask again.
+	missed []time.Time
+}
+
 // WriteMatches writes the matches to the database, along with any tournament,
 // series or team they need that isn't stored yet. Matches whose tournament or
-// series can't be loaded are skipped, and the next run retries them.
+// series can't be loaded are skipped and reported as missed.
 // @param matches - the matches to write.
-func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) {
+func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) WriteResult {
+	var result WriteResult
 	if len(matches) == 0 {
-		return
+		return result
+	}
+	missAll := func() WriteResult {
+		for _, match := range matches {
+			result.missed = append(result.missed, match.ModifiedAt)
+		}
+		return result
 	}
 	// Tournaments go first: fetching a missing one also stores its series.
 	tournaments, err := client.ensureStored(FlagTournament, client.DBConnector.ExistingTournamentIDs,
 		matchIDs(matches, func(m pandatypes.MatchLike) int { return m.Tournament.ID }))
 	if err != nil {
 		client.Logger.Errorf("Error checking tournaments: %v", err)
-		return
+		return missAll()
 	}
 	// A match can move to a series its stored tournament doesn't point at yet, so
 	// having the tournament doesn't mean the series is there.
@@ -51,7 +69,7 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) {
 		matchIDs(matches, func(m pandatypes.MatchLike) int { return m.Serie.ID }))
 	if err != nil {
 		client.Logger.Errorf("Error checking series: %v", err)
-		return
+		return missAll()
 	}
 
 	writable := make(pandatypes.MatchLikes, 0, len(matches))
@@ -59,19 +77,27 @@ func (client *PandaClient) WriteMatches(matches pandatypes.MatchLikes) {
 		if !tournaments[match.Tournament.ID] || !series[match.Serie.ID] {
 			client.Logger.Errorf("Skipping match %d: tournament %d or series %d is missing",
 				match.ID, match.Tournament.ID, match.Serie.ID)
+			result.missed = append(result.missed, match.ModifiedAt)
 			continue
 		}
 		writable = append(writable, match)
 	}
 	// A batch holds its row locks until it commits. Taking them in one order
-	// keeps the lives poll and the hourly run from deadlocking each other.
+	// keeps the minute poll and the daily run from deadlocking each other.
 	slices.SortStableFunc(writable, func(a, b pandatypes.MatchLike) int { return cmp.Compare(a.ID, b.ID) })
 
 	rows := client.missingTeams(writable)
 	for _, match := range writable {
 		rows = append(rows, match.ToRow())
 	}
-	client.writeRows(rows)
+	changed, failed := client.writeRows(rows)
+	result.changed = changed
+	for _, row := range failed {
+		if match, ok := row.(pandatypes.MatchRow); ok {
+			result.missed = append(result.missed, match.ModifiedAt)
+		}
+	}
+	return result
 }
 
 // matchIDs collects one id per match, without repeats.
@@ -174,28 +200,48 @@ func (client *PandaClient) missingTeams(matches pandatypes.MatchLikes) []pandaty
 
 // writeRows writes all rows in one batch, which Postgres commits as a whole. One
 // bad row therefore fails every row, so on an error each is written by itself.
-func (client *PandaClient) writeRows(rows []pandatypes.RowLike) {
+// @returns how many rows the batch changed, and the rows that couldn't be written.
+func (client *PandaClient) writeRows(rows []pandatypes.RowLike) (int64, []pandatypes.RowLike) {
+	var failed []pandatypes.RowLike
 	batch := new(pgx.Batch)
 	queue := dbtypes.New(batchQueue{DBTX: client.DB, batch: batch})
 	queued := make([]pandatypes.RowLike, 0, len(rows))
 	for _, row := range rows {
 		if err := row.WriteToDB(client.Ctx, queue); err != nil {
 			client.Logger.Errorf("Error preparing row: %v", err)
+			failed = append(failed, row)
 			continue
 		}
 		queued = append(queued, row)
 	}
 	if len(queued) == 0 {
-		return
+		return 0, failed
 	}
-	err := client.DB.SendBatch(client.Ctx, batch).Close()
+	changed, err := client.sendBatch(batch)
 	if err == nil {
-		return
+		return changed, failed
 	}
 	client.Logger.Warnf("Batch of %d rows failed, writing them one at a time: %v", len(queued), err)
 	for _, row := range queued {
 		if err = row.WriteToDB(client.Ctx, client.DBConnector); err != nil {
 			client.Logger.Errorf("Error writing row: %v", err)
+			failed = append(failed, row)
 		}
 	}
+	return 0, failed
+}
+
+// sendBatch runs a batch of writes and counts the rows they changed.
+func (client *PandaClient) sendBatch(batch *pgx.Batch) (int64, error) {
+	results := client.DB.SendBatch(client.Ctx, batch)
+	var changed int64
+	for range batch.Len() {
+		tag, err := results.Exec()
+		if err != nil {
+			_ = results.Close()
+			return 0, err
+		}
+		changed += tag.RowsAffected()
+	}
+	return changed, results.Close()
 }

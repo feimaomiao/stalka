@@ -53,11 +53,14 @@ type PandaClient struct {
 	// DB is the pool behind DBConnector, for writes that go out as one batch.
 	DB  BatchDB
 	Run atomic.Int64
-	Ctx context.Context
+	// changedSince is how far GetChangedMatches has read. Only that uses it.
+	changedSince time.Time
+	Ctx          context.Context
 }
 
-// Startup performs the initial setup for the PandaClient, which includes
-// updating games, leagues, series, tournaments, and matches.
+// Startup fills an empty or long outdated database: every page of games,
+// leagues, series, tournaments, teams and matches. At Pandascore's 60 requests a
+// minute that takes a couple of minutes, so check NeedsSetup first.
 // @returns an error if any of the requests fail.
 func (client *PandaClient) Startup() error {
 	steps := []func() error{
@@ -76,12 +79,6 @@ func (client *PandaClient) Startup() error {
 			client.Logger.Errorf("Startup step failed: %v", err)
 			errs = append(errs, err)
 		}
-	}
-	// Prime the is_live flag immediately so the UI doesn't have to wait for
-	// the first livesTicker tick. A failure here shouldn't block startup —
-	// the ticker will retry every LivesPollInterval.
-	if liveErr := client.GetLives(); liveErr != nil {
-		client.Logger.Errorf("Initial /lives fetch failed (will retry on ticker): %v", liveErr)
 	}
 	client.Logger.Infof("Done with initial setup, made %d requests", client.Run.Load())
 	return errors.Join(errs...)

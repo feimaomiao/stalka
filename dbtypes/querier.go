@@ -6,6 +6,8 @@ package dbtypes
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Querier interface {
@@ -33,6 +35,7 @@ type Querier interface {
 	InsertToSeries(ctx context.Context, arg InsertToSeriesParams) error
 	InsertToTeams(ctx context.Context, arg InsertToTeamsParams) error
 	InsertToTournaments(ctx context.Context, arg InsertToTournamentsParams) error
+	LatestMatchModified(ctx context.Context) (pgtype.Timestamp, error)
 	LeagueExist(ctx context.Context, id int32) (int64, error)
 	// MarkMatchRemoved records that PandaScore no longer has this match.
 	MarkMatchRemoved(ctx context.Context, id int32) error
