@@ -176,6 +176,9 @@ WHERE NOT is_live
 ORDER BY expected_start_time DESC
 LIMIT $1;
 
+-- name: LatestMatchModified :one
+SELECT modified_at FROM matches WHERE modified_at IS NOT NULL ORDER BY modified_at DESC LIMIT 1;
+
 -- MarkMatchRemoved records that PandaScore no longer has this match.
 -- name: MarkMatchRemoved :exec
 UPDATE MATCHES

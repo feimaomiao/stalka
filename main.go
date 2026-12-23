@@ -21,16 +21,18 @@ import (
 var schema string
 
 const (
-	LivesPollInterval = 5 * time.Minute
+	// pollInterval is how often live and changed matches are read. It costs two
+	// requests, out of Pandascore's 60 a minute and 1,000 an hour.
+	pollInterval = time.Minute
 	// requestTimeout bounds a whole request. Without it a server that accepts a
 	// connection and never answers blocks its ticker forever, with no error.
 	requestTimeout = 30 * time.Second
 	hoursPerDay    = 24
-	// The hourly and daily runs start offset from the lives poll. Their periods are
-	// multiples of its period, so otherwise all three would fire in the same
-	// instant, and Pandascore's burst limit answers that with 429s.
-	matchTickerOffset = 2 * time.Minute
-	setupTickerOffset = 7 * time.Minute
+	// The hourly and daily runs start offset from each other. One period is a
+	// multiple of the other, so otherwise both would fire in the same minute and
+	// share its 60 requests.
+	reconcileTickerOffset = 2 * time.Minute
+	dailyTickerOffset     = 7 * time.Minute
 )
 
 // DatabaseConnector is a struct that holds the database connection and the dbtypes.Queries object.
@@ -78,8 +80,6 @@ func Init(ctx context.Context, log *zap.SugaredLogger) (DatabaseConnector, error
 	}, nil
 }
 
-// refresh re-fetches the slow-moving entities. Each ticker goroutine keeps its
-// own error: sharing one would let a tolerated /lives failure trip a Fatal here.
 // every runs fn each period, starting one period after offset. Runs never
 // overlap each other: a tick that lands during a run is dropped.
 func every(period, offset time.Duration, fn func()) {
@@ -93,6 +93,8 @@ func every(period, offset time.Duration, fn func()) {
 	}()
 }
 
+// refresh reads what changed recently in the slow-moving entities, and the whole
+// match window. One failed step doesn't stop the rest.
 func refresh(panda *client.PandaClient) error {
 	steps := []func() error{
 		panda.UpdateGames,
@@ -100,6 +102,7 @@ func refresh(panda *client.PandaClient) error {
 		func() error { return panda.GetSeries(false) },
 		func() error { return panda.GetTeams(false) },
 		func() error { return panda.GetTournaments(false) },
+		func() error { return panda.GetMatches(false) },
 	}
 	var errs []error
 	for _, step := range steps {
@@ -136,44 +139,46 @@ func main() {
 		Run:         atomic.Int64{},
 		Ctx:         ctx,
 	}
-	// Failures past this point are logged, not fatal: a restart would repeat every
-	// request Startup made and fix nothing, while the tickers keep data moving.
-	err = client.Startup()
-	if err != nil {
-		sugar.Errorf("Startup incomplete, the next daily run will repeat it: %v", err)
+	// Failures past this point are logged, not fatal: a restart would repeat the
+	// same requests and fix nothing, while the tickers keep data moving.
+	needsSetup := !client.ResumeChanges()
+	sync := func() {
+		var syncErr error
+		if needsSetup {
+			sugar.Info("Running the full setup")
+			syncErr = client.Startup()
+			needsSetup = syncErr != nil
+		} else {
+			sugar.Info("Running the daily refresh")
+			syncErr = refresh(&client)
+		}
+		if syncErr != nil {
+			sugar.Errorf("Refresh incomplete, the next daily run will repeat it: %v", syncErr)
+		}
+		sugar.Infof("Done with refresh, made %d requests so far", client.Run.Load())
 	}
-	needsStartup := err != nil
-	every(LivesPollInterval, 0, func() {
-		sugar.Info("Lives ticker fired")
+	poll := func() {
 		if liveErr := client.GetLives(); liveErr != nil {
 			sugar.Error(liveErr)
 		}
-		sugar.Infof("Done with lives update, made %d requests so far", client.Run.Load())
-	})
-	every(time.Hour, matchTickerOffset, func() {
-		sugar.Info("Matchticker fired")
-		if matchErr := client.GetMatches(false); matchErr != nil {
-			sugar.Error(matchErr)
+		if changeErr := client.GetChangedMatches(); changeErr != nil {
+			sugar.Error(changeErr)
 		}
+	}
+	// On an empty database the poll would fetch every tournament one by one, so
+	// there the setup goes first. Otherwise nothing should hold up live matches.
+	if !needsSetup {
+		poll()
+	}
+	sync()
+	every(pollInterval, 0, poll)
+	every(time.Hour, reconcileTickerOffset, func() {
 		if reconcileErr := client.ReconcileMatches(); reconcileErr != nil {
 			sugar.Error(reconcileErr)
 		}
-		sugar.Infof("Done with run, made %d requests so far", client.Run.Load())
+		sugar.Infof("Done with reconcile, made %d requests so far", client.Run.Load())
 	})
-	every(hoursPerDay*time.Hour, setupTickerOffset, func() {
-		sugar.Info("Setupticker fired")
-		var setupErr error
-		if needsStartup {
-			setupErr = client.Startup()
-			needsStartup = setupErr != nil
-		} else {
-			setupErr = refresh(&client)
-		}
-		if setupErr != nil {
-			sugar.Error(setupErr)
-		}
-		sugar.Infof("Done with setup, made %d requests so far", client.Run.Load())
-	})
+	every(hoursPerDay*time.Hour, dailyTickerOffset, sync)
 	for {
 		time.Sleep(time.Hour)
 	}

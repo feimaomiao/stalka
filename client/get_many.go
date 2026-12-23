@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"encoding/json"
@@ -21,14 +22,14 @@ const (
 	sortedBy = "-modified_at"
 	Pages    = 20
 	// MatchPages and SetupMatchPages cap the pages read from each match list, in
-	// the hourly run and at startup.
+	// the daily run and in the first setup.
 	MatchPages      = 10
 	SetupMatchPages = 25
 	// firstPage is where Pandascore pagination starts; page=0 is an empty list.
 	firstPage = 1
 	// ReconcileBatch caps the matches ReconcileMatches refetches per run. Each
-	// costs one request against the 1k/hour quota.
-	ReconcileBatch = 100
+	// costs one request, and the polls need room in the same 60 a minute.
+	ReconcileBatch = 40
 	// maxFailuresInRow stops a run of requests once Pandascore looks down, since
 	// each one can take the full request timeout to fail.
 	maxFailuresInRow = 3
@@ -192,17 +193,23 @@ func (client *PandaClient) GetTournaments(setup bool) error {
 
 // getMatchPage reads one page of a match list: upcoming, past or running.
 func (client *PandaClient) getMatchPage(list string, page int) (pandatypes.MatchLikes, error) {
-	body, err := client.getBody([]string{matchesEndpoint, list}, map[string]string{"page": strconv.Itoa(page)})
+	return client.fetchMatches([]string{matchesEndpoint, list}, map[string]string{"page": strconv.Itoa(page)})
+}
+
+// fetchMatches makes one request that answers with an array of matches.
+func (client *PandaClient) fetchMatches(paths []string, params map[string]string) (pandatypes.MatchLikes, error) {
+	name := strings.Join(paths, "/")
+	body, err := client.getBody(paths, params)
 	if err != nil {
-		client.Logger.Errorf("Error fetching %s matches page %d: %v", list, page, err)
+		client.Logger.Errorf("Error fetching %s page %s: %v", name, params["page"], err)
 		return nil, err
 	}
 	var result pandatypes.MatchLikes
 	if err = json.Unmarshal(body, &result); err != nil {
-		client.Logger.Errorf("Error unmarshalling %s matches page %d: %v", list, page, err)
+		client.Logger.Errorf("Error unmarshalling %s page %s: %v", name, params["page"], err)
 		return nil, err
 	}
-	client.Logger.Debugf("Got %d %s matches on page %d", len(result), list, page)
+	client.Logger.Debugf("Got %d matches from %s page %s", len(result), name, params["page"])
 	return result, nil
 }
 
@@ -245,6 +252,8 @@ func (client *PandaClient) getMatchList(list string, maxPages int) matchList {
 }
 
 // GetMatches gets all upcoming and past matches and writes to the database.
+// GetChangedMatches keeps them current in between, so this only has to catch
+// what that missed. The rows it logs as changed are a measure of that.
 // @returns an error if no page could be read.
 func (client *PandaClient) GetMatches(setup bool) error {
 	client.Logger.Info("Getting matches")
@@ -258,7 +267,11 @@ func (client *PandaClient) GetMatches(setup bool) error {
 	wg.Go(func() { past = client.getMatchList("past", maxPages) })
 	wg.Wait()
 
-	client.WriteMatches(slices.Concat(upcoming.matches, past.matches))
+	written := client.WriteMatches(slices.Concat(upcoming.matches, past.matches))
+	if written.err != nil {
+		return fmt.Errorf("writing matches: %w", written.err)
+	}
+	client.Logger.Infof("Full match read changed %d rows", written.changed)
 	failed := upcoming.failed + past.failed
 	err := errors.Join(upcoming.err, past.err)
 	if upcoming.loaded+past.loaded == 0 {
@@ -350,8 +363,8 @@ func (client *PandaClient) GetLives() error {
 	}
 	client.Logger.Debugf("Synced is_live for %d live matches", len(liveIDs))
 
-	// A match that just left the running feed has its result on no list we poll
-	// until the hourly run, so fetch it now. If this fails, that run still has it.
+	// Fetch a match that just left the running feed, so its result doesn't wait
+	// for Pandascore's next edit. If this fails, the change poll still has it.
 	for _, row := range flipped {
 		if row.IsLive {
 			continue

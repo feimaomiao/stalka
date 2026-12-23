@@ -477,6 +477,17 @@ func (q *Queries) InsertToTournaments(ctx context.Context, arg InsertToTournamen
 	return err
 }
 
+const latestMatchModified = `-- name: LatestMatchModified :one
+SELECT modified_at FROM matches WHERE modified_at IS NOT NULL ORDER BY modified_at DESC LIMIT 1
+`
+
+func (q *Queries) LatestMatchModified(ctx context.Context) (pgtype.Timestamp, error) {
+	row := q.db.QueryRow(ctx, latestMatchModified)
+	var modified_at pgtype.Timestamp
+	err := row.Scan(&modified_at)
+	return modified_at, err
+}
+
 const leagueExist = `-- name: LeagueExist :one
 SELECT COUNT(*) FROM leagues WHERE id = $1
 `

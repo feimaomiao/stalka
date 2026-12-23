@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/feimaomiao/stalka/pandatypes"
 	"github.com/h2non/gock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func newMatch(id int) pandatypes.MatchLike {
@@ -139,6 +142,17 @@ func TestWriteMatchesSkipsMissingParent(t *testing.T) {
 	}
 }
 
+func newTeamMatch(id int, winnerType string, teams ...int) pandatypes.MatchLike {
+	match := newMatch(id)
+	match.WinnerType = winnerType
+	for _, team := range teams {
+		match.Opponents = appendZero(match.Opponents)
+		opponent := &match.Opponents[len(match.Opponents)-1].Opponent
+		opponent.ID, opponent.Name = team, "From match"
+	}
+	return match
+}
+
 func TestWriteMatchesStoresMissingTeams(t *testing.T) {
 	seedMatches(t)
 	client := newDBClient(t)
@@ -146,19 +160,8 @@ func TestWriteMatchesStoresMissingTeams(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO teams (id, name, game_id) VALUES (1, 'Stored', 1)`); err != nil {
 		t.Fatalf("seed team: %v", err)
 	}
-	withTeams := func(id int, winnerType string, teams ...int) pandatypes.MatchLike {
-		match := newMatch(id)
-		match.WinnerType = winnerType
-		for _, team := range teams {
-			match.Opponents = appendZero(match.Opponents)
-			opponent := &match.Opponents[len(match.Opponents)-1].Opponent
-			opponent.ID, opponent.Name = team, "From match"
-		}
-		return match
-	}
-
 	client.WriteMatches(pandatypes.MatchLikes{
-		withTeams(9001, "Team", 1, 2), withTeams(9002, "Team", 2, 3), withTeams(9003, "Player", 4),
+		newTeamMatch(9001, "Team", 1, 2), newTeamMatch(9002, "Team", 2, 3), newTeamMatch(9003, "Player", 4),
 	})
 
 	if got := countRows(t, "teams", 2, 3); got != 2 {
@@ -173,6 +176,31 @@ func TestWriteMatchesStoresMissingTeams(t *testing.T) {
 	}
 	if name != "Stored" {
 		t.Errorf("stored team was overwritten with %q", name)
+	}
+}
+
+// Two batches that store the same new teams must lock them in one order, or
+// Postgres kills one of them.
+func TestWriteMatchesDoesNotDeadlockOnTeams(t *testing.T) {
+	const teams = 200
+	seedMatches(t)
+	client := newDBClient(t)
+	core, logs := observer.New(zap.WarnLevel)
+	client.Logger = zap.New(core).Sugar()
+	for round := range 5 {
+		base := 10000 * (round + 1)
+		var rising, falling pandatypes.MatchLikes
+		for i := range teams {
+			rising = append(rising, newTeamMatch(base+2*i, "Team", base+i))
+			falling = append(falling, newTeamMatch(base+2*i+1, "Team", base+teams-1-i))
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { client.WriteMatches(rising) })
+		wg.Go(func() { client.WriteMatches(falling) })
+		wg.Wait()
+	}
+	for _, entry := range logs.All() {
+		t.Error(entry.Message)
 	}
 }
 
